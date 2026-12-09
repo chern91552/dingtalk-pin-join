@@ -1,6 +1,8 @@
 package com.chen91552.dingtalkpinjoin;
 
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import de.robv.android.xposed.XposedHelpers;
 
@@ -19,11 +21,17 @@ import de.robv.android.xposed.XposedHelpers;
 public class UnreadClearer {
 
     private static final String PREFIX = "[UNREAD] ";
+    private static final ExecutorService EXECUTOR =
+            Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "unread-clearer");
+                t.setDaemon(true);
+                return t;
+            });
 
     // ==================== 对外入口（SilentJoin.clearUnreadAsync 已同步改到这里） ====================
 
     public static void start(final String cid) {
-        new Thread(() -> run(cid), "unread-" + cid).start();
+        EXECUTOR.execute(() -> run(cid));
     }
 
     // ==================== 后台 runner：先等 Conversation 就绪，再多趟延迟清除 ====================

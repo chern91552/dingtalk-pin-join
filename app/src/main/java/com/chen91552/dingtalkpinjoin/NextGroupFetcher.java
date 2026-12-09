@@ -1,6 +1,8 @@
 package com.chen91552.dingtalkpinjoin;
 
 import java.util.ArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ConcurrentHashMap;
 
 import de.robv.android.xposed.XposedHelpers;
@@ -13,6 +15,12 @@ public class NextGroupFetcher {
     private static final int MAX_POLLS = 3;
 
     private static final ConcurrentHashMap<String, Long> polling = new ConcurrentHashMap<>();
+    private static final ExecutorService EXECUTOR =
+            Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "next-group-fetcher");
+                t.setDaemon(true);
+                return t;
+            });
 
     public static void schedule(final String cid, final long taskId) {
         if (!SilentJoin.isActive(taskId)) return;
@@ -21,25 +29,22 @@ public class NextGroupFetcher {
     }
 
     private static void poll(final String cid, final int attempt, final long taskId) {
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    if (attempt > 0) Thread.sleep(POLL_INTERVAL_MS);
-                    if (!SilentJoin.isActive(taskId)) {
-                        polling.remove(cid, taskId);
-                        return;
-                    }
-                    fetchChatContext(cid, attempt, taskId);
-                } catch (InterruptedException ignored) {
+        EXECUTOR.execute(() -> {
+            try {
+                if (attempt > 0) Thread.sleep(POLL_INTERVAL_MS);
+                if (!SilentJoin.isActive(taskId)) {
                     polling.remove(cid, taskId);
-                } catch (Throwable t) {
-                    polling.remove(cid, taskId);
-                    SilentJoin.log("NextFetcher ERR: " + t);
-                    SilentJoin.onError(taskId, "获取置顶卡片失败");
+                    return;
                 }
+                fetchChatContext(cid, attempt, taskId);
+            } catch (InterruptedException ignored) {
+                polling.remove(cid, taskId);
+            } catch (Throwable t) {
+                polling.remove(cid, taskId);
+                SilentJoin.log("NextFetcher ERR: " + t);
+                SilentJoin.onError(taskId, "获取置顶卡片失败");
             }
-        }).start();
+        });
     }
 
     private static void fetchChatContext(String cid, int attempt, long taskId) throws Throwable {

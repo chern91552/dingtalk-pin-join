@@ -49,9 +49,10 @@ public final class ForestAuditStatusView
         root.addView(statusDot, dotParams);
 
         statusText = new TextView(activity);
-        statusText.setTextSize(12);
+        statusText.setTextSize(11);
         statusText.setTextColor(dark ? 0xFFE0E0E0 : 0xFF333333);
         statusText.setMaxLines(2);
+        statusText.setEllipsize(android.text.TextUtils.TruncateAt.END);
         root.addView(statusText, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -96,8 +97,26 @@ public final class ForestAuditStatusView
         root.setVisibility(View.VISIBLE);
         if (snapshot.status == ForestAudit.STATUS_RUNNING) {
             statusDot.setBackground(circle(0xFF1677FF));
-            String text = "置顶查证中  " + snapshot.completed + "/" + snapshot.target;
-            if (snapshot.groupName != null && !snapshot.groupName.isEmpty()) {
+            String text;
+            if (snapshot.evergreenMode) {
+                String groupName = snapshot.groupName == null
+                        || snapshot.groupName.isEmpty()
+                        ? "本群" : snapshot.groupName;
+                text = "[" + groupName + "]查证中\n";
+                text += snapshot.certificateTotal > 0
+                        ? "证书" + snapshot.certificateCompleted
+                                + "/" + snapshot.certificateTotal
+                                + "｜查询" + snapshot.certificateNetworkQueries
+                        : "正在读取证书列表";
+                if (snapshot.detail != null && !snapshot.detail.isEmpty()) {
+                    text += "｜" + snapshot.detail;
+                }
+            } else {
+                text = ForestAudit.taskName() + "中  "
+                        + snapshot.completed + "/" + snapshot.target;
+            }
+            if (!snapshot.evergreenMode
+                    && snapshot.groupName != null && !snapshot.groupName.isEmpty()) {
                 text += " · 当前：" + snapshot.groupName;
             }
             statusText.setText(text);

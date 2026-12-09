@@ -1,8 +1,9 @@
 package com.chen91552.dingtalkpinjoin;
 
-import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 import de.robv.android.xposed.XposedHelpers;
@@ -21,6 +22,9 @@ public class SilentJoin {
     public static volatile boolean clearUnread;
     public static volatile boolean muteNewGroups;
     public static volatile boolean muteAtAll;
+    public static volatile boolean waterGroups;
+    public static volatile boolean waterCurrentGroup;
+    public static volatile int waterGrams;
     public static volatile int target;
     public static volatile int joinedCount;
     public static volatile int alreadyJoinedCount;
@@ -31,9 +35,17 @@ public class SilentJoin {
     private static volatile int invalidLinkCount;
     private static volatile int approvalCount;
     private static volatile int requestFailedCount;
+    private static volatile int wateredGroupCount;
+    private static volatile int totalWateredGrams;
+    private static volatile long remainingWaterEnergy = -1L;
+    private static volatile String lastJoinedLink;
 
-    private static final Set<String> seenCodes = new HashSet<>();
-    private static final Set<String> joinedCids = new HashSet<>();
+    private static final Set<String> seenCodes = ConcurrentHashMap.newKeySet();
+    private static final Set<String> joinedCids = ConcurrentHashMap.newKeySet();
+    private static final Map<String, String> pendingGroupLinks =
+            new ConcurrentHashMap<>();
+    private static final Map<Integer, Integer> wateringGramCounts =
+            new ConcurrentHashMap<>();
     private static final AtomicLong TASK_SEQUENCE = new AtomicLong();
     private static final Set<StatusListener> statusListeners = new CopyOnWriteArraySet<>();
     private static volatile long activeTaskId;
@@ -41,8 +53,11 @@ public class SilentJoin {
     private static volatile String statusDetail = "";
     private static volatile long statusExpiresAt;
 
-    public static synchronized void start(String cid, int count, boolean clearUnreadFlag,
-                                          boolean muteNewGroupsFlag, boolean muteAtAllFlag) {
+    public static synchronized void start(
+            String cid, int count, boolean clearUnreadFlag,
+            boolean muteNewGroupsFlag, boolean muteAtAllFlag,
+            boolean waterGroupsFlag, boolean waterCurrentGroupFlag,
+            int waterGramsValue) {
         if (running) {
             Toaster.show("已有静默加群任务正在运行");
             return;
@@ -52,7 +67,7 @@ public class SilentJoin {
             return;
         }
         if (ForestAudit.isRunning()) {
-            Toaster.show("请先停止置顶查证任务");
+            Toaster.show("请先停止" + ForestAudit.taskName() + "任务");
             return;
         }
         long taskId = TASK_SEQUENCE.incrementAndGet();
@@ -65,26 +80,42 @@ public class SilentJoin {
         clearUnread = clearUnreadFlag;
         muteNewGroups = muteNewGroupsFlag;
         muteAtAll = muteNewGroupsFlag && muteAtAllFlag;
+        waterGroups = waterGroupsFlag;
+        waterCurrentGroup = waterGroupsFlag && waterCurrentGroupFlag;
+        waterGrams = waterGroupsFlag ? waterGramsValue : 0;
         joinedCount = 0;
         alreadyJoinedCount = 0;
         newlyJoinedCount = 0;
-        lastGroupName = null;
         currentCid = cid;
+        lastGroupName = conversationName(cid);
         noTopCount = 0;
         invalidLinkCount = 0;
         approvalCount = 0;
         requestFailedCount = 0;
+        resetWateringStatistics();
+        lastJoinedLink = null;
         seenCodes.clear();
         joinedCids.clear();
+        pendingGroupLinks.clear();
         notifyStatusChanged();
 
         summary("静默加群开始，共 " + count + " 个"
                 + "（免打扰：" + optionText(muteNewGroups)
-                + "，@所有人不提醒：" + optionText(muteAtAll) + "）");
+                + "，@所有人不提醒：" + optionText(muteAtAll)
+                + "，边加群边浇水：" + optionText(waterGroups)
+                + (waterGroups ? " " + waterGrams + "g"
+                + (waterCurrentGroup ? "，含当前群" : "") : "")
+                + "）");
         Toaster.show("🔇 静默加群开始，共 " + count + " 个");
-        log("start cid=" + cid + " N=" + count);
+        log("start cid=" + cid + " N=" + count
+                + " watering=" + waterGroups + " grams=" + waterGrams
+                + " current=" + waterCurrentGroup);
 
-        NextGroupFetcher.schedule(cid, taskId);
+        if (waterCurrentGroup) {
+            waterCurrentGroupBeforeJoin(cid, taskId);
+        } else {
+            NextGroupFetcher.schedule(cid, taskId);
+        }
     }
 
     public static synchronized void stop() {
@@ -101,6 +132,7 @@ public class SilentJoin {
         String msg = "用户停止静默加群，已成功处理 " + stoppedAt + "/" + target + " 个群";
         summary("[停止] " + msg);
         summary(buildStatistics());
+        summary(lastJoinedLinkSummary());
         log(msg);
         notifyStatusChanged();
         Toaster.show("静默加群已停止");
@@ -120,6 +152,7 @@ public class SilentJoin {
         summary("[" + category + "] " + currentSubject() + "：" + msg);
         summary("[终止] 静默加群任务异常终止");
         summary(buildStatistics());
+        summary(lastJoinedLinkSummary());
         notifyStatusChanged();
         Toaster.show("⚠️ 静默加群异常：" + msg + "（已成功 " + joinedCount + " 个）");
     }
@@ -129,15 +162,25 @@ public class SilentJoin {
         try {
             String code = extractParam(nexturl, "code");
             String origin = extractParam(nexturl, "origin");
-            if (code == null || code.isEmpty()) return;
+            if (code == null || code.isEmpty()) {
+                onError(taskId, "下一群链接没有邀请码");
+                return;
+            }
+            boolean duplicate;
             synchronized (SilentJoin.class) {
-                if (!isActive(taskId) || !seenCodes.add(code)) return;
+                if (!isActive(taskId)) return;
+                duplicate = !seenCodes.add(code);
+            }
+            if (duplicate) {
+                onError(taskId, "检测到重复的下一群链接，链路可能成环");
+                return;
             }
 
             log("nexturl code=" + code);
             verifyCode(code, origin != null ? origin : "11", taskId, 0);
         } catch (Throwable t) {
             log("onNextUrl ERR: " + t);
+            onError(taskId, "解析下一群链接失败");
         }
     }
 
@@ -195,6 +238,7 @@ public class SilentJoin {
 
         synchronized (SilentJoin.class) {
             if (!isActive(taskId)) return;
+            pendingGroupLinks.put(cid, buildJoinLink(code, origin));
             if (!joinedCids.add(cid)) {
                 onAlreadyJoined(cid, taskId);
                 return;
@@ -332,6 +376,7 @@ public class SilentJoin {
         joinedCount++;
         newlyJoinedCount++;
         currentCid = cid;
+        rememberLastJoinedLink(cid);
         String name = lastGroupName != null ? lastGroupName : cid;
         summary("[成功] 新加入群：" + name + "（第 " + joinedCount + "/" + target + " 个）");
         log("joined " + cid + " count=" + joinedCount + "/" + target);
@@ -345,12 +390,7 @@ public class SilentJoin {
         if (joinedCount % 5 == 0) {
             Toaster.show("✅ 已静默加入第 " + joinedCount + " 个群");
         }
-        if (joinedCount >= target) {
-            finish(taskId);
-            return;
-        }
-
-        NextGroupFetcher.schedule(cid, taskId);
+        waterThenContinue(cid, name, taskId);
     }
 
     static synchronized void onAlreadyJoined(String cid, long taskId) {
@@ -359,6 +399,7 @@ public class SilentJoin {
         joinedCount++;
         alreadyJoinedCount++;
         currentCid = cid;
+        rememberLastJoinedLink(cid);
         String name = lastGroupName != null ? lastGroupName : cid;
         summary("[已加过] " + name + "（第 " + joinedCount + "/" + target + " 个）");
         log("already joined cid=" + cid + " count=" + joinedCount + "/" + target);
@@ -373,12 +414,107 @@ public class SilentJoin {
             Toaster.show("✅ 已加群第 " + joinedCount + " 个群");
         }
 
-        if (joinedCount >= target) {
-            finish(taskId);
+        waterThenContinue(cid, name, taskId);
+    }
+
+    private static void waterCurrentGroupBeforeJoin(String cid, long taskId) {
+        String name = conversationName(cid);
+        Toaster.show("正在给当前群浇水");
+        JoinWatering.start(cid, name, waterGrams, taskId,
+                new JoinWatering.Callback() {
+                    @Override
+                    public void onJoinedConfirmed() {
+                        // 当前群不计入本轮静默加群数量。
+                    }
+
+                    @Override
+                    public void onAdjusted(int requestedGrams, int actualGrams) {
+                        if (!isActive(taskId)) return;
+                        summary("[当前群浇水调整] " + name + "：设置 "
+                                + requestedGrams + "g｜今日剩余可浇 "
+                                + actualGrams + "g");
+                    }
+
+                    @Override
+                    public void onSkipped(String reason) {
+                        if (!isActive(taskId)) return;
+                        summary("[当前群跳过浇水] " + name + "：" + reason);
+                        NextGroupFetcher.schedule(cid, taskId);
+                    }
+
+                    @Override
+                    public void onSuccess(int grams, long remainingEnergy) {
+                        if (!isActive(taskId)) return;
+                        recordWateringSuccess(grams, remainingEnergy);
+                        summary("[当前群浇水成功] " + name + "：" + grams
+                                + "g｜剩余蚂蚁森林水量 " + remainingEnergy + "g");
+                        NextGroupFetcher.schedule(cid, taskId);
+                    }
+
+                    @Override
+                    public void onFailure(String reason) {
+                        if (!isActive(taskId)) return;
+                        setCurrentGroupName(taskId, name);
+                        onError(taskId, "当前群浇水中断：" + reason);
+                    }
+                });
+    }
+
+    private static void waterThenContinue(
+            String cid, String name, long taskId) {
+        if (!isActive(taskId)) return;
+        if (!waterGroups) {
+            finishOrContinue(cid, taskId);
             return;
         }
+        JoinWatering.start(cid, name, waterGrams, taskId,
+                new JoinWatering.Callback() {
+                    @Override
+                    public void onJoinedConfirmed() {
+                        // 新群或已加入群均已在会话中，计数已在上游完成。
+                    }
 
-        NextGroupFetcher.schedule(cid, taskId);
+                    @Override
+                    public void onAdjusted(int requestedGrams, int actualGrams) {
+                        if (!isActive(taskId)) return;
+                        summary("[浇水调整] " + name + "：设置 "
+                                + requestedGrams + "g｜今日剩余可浇 "
+                                + actualGrams + "g");
+                    }
+
+                    @Override
+                    public void onSkipped(String reason) {
+                        if (!isActive(taskId)) return;
+                        summary("[跳过浇水] " + name + "：" + reason);
+                        finishOrContinue(cid, taskId);
+                    }
+
+                    @Override
+                    public void onSuccess(int grams, long remainingEnergy) {
+                        if (!isActive(taskId)) return;
+                        recordWateringSuccess(grams, remainingEnergy);
+                        summary("[浇水成功] " + name + "：" + grams
+                                + "g｜剩余蚂蚁森林水量 " + remainingEnergy + "g");
+                        finishOrContinue(cid, taskId);
+                    }
+
+                    @Override
+                    public void onFailure(String reason) {
+                        if (!isActive(taskId)) return;
+                        setCurrentGroupName(taskId, name);
+                        onError(taskId, "浇水中断：" + reason);
+                    }
+                });
+    }
+
+    private static synchronized void finishOrContinue(
+            String cid, long taskId) {
+        if (!isActive(taskId)) return;
+        if (joinedCount >= target) {
+            finish(taskId);
+        } else {
+            NextGroupFetcher.schedule(cid, taskId);
+        }
     }
 
     private static void clearUnreadAsync(String cid) {
@@ -387,6 +523,45 @@ public class SilentJoin {
 
     private static String optionText(boolean enabled) {
         return enabled ? "开" : "关";
+    }
+
+    private static synchronized void rememberLastJoinedLink(String cid) {
+        String link = pendingGroupLinks.get(cid);
+        if (link != null && !link.isEmpty()) lastJoinedLink = link;
+    }
+
+    private static String buildJoinLink(String code, int origin) {
+        return "dingtalk://dingtalkclient/action/joingroup?code="
+                + code + "&_dt_no_comment=1&origin=" + origin;
+    }
+
+    private static String lastJoinedLinkSummary() {
+        return "[最后加群链接] "
+                + (lastJoinedLink == null || lastJoinedLink.isEmpty()
+                ? "无" : lastJoinedLink);
+    }
+
+    private static String conversationName(String cid) {
+        try {
+            ClassLoader cl = MainHook.getClassLoader();
+            Class<?> serviceClass = XposedHelpers.findClass(
+                    "com.alibaba.wukong.im.ConversationService", cl);
+            Class<?> engineClass = XposedHelpers.findClass(
+                    "com.alibaba.wukong.im.IMEngine", cl);
+            Object service = XposedHelpers.callStaticMethod(
+                    engineClass, "getIMService", serviceClass);
+            Object conversation = XposedHelpers.callMethod(
+                    service, "getConversationFromMemory", cid);
+            Object title = conversation == null ? null
+                    : XposedHelpers.callMethod(conversation, "title");
+            if (title != null && !String.valueOf(title).trim().isEmpty()) {
+                return String.valueOf(title);
+            }
+        } catch (Throwable ignored) {}
+        if (MainHook.curName != null && !MainHook.curName.trim().isEmpty()) {
+            return MainHook.curName;
+        }
+        return cid;
     }
 
     static synchronized void finish(long taskId) {
@@ -399,6 +574,7 @@ public class SilentJoin {
         statusExpiresAt = android.os.SystemClock.elapsedRealtime() + TERMINAL_STATUS_VISIBLE_MS;
         summary("[完成] " + msg);
         summary(buildStatistics());
+        summary(lastJoinedLinkSummary());
         Toaster.show("✅ " + msg);
         log(msg);
         notifyStatusChanged();
@@ -485,7 +661,7 @@ public class SilentJoin {
     }
 
     static void summary(String msg) {
-        try { FileLogger.write(FileLogger.CAT_SUMMARY, msg); } catch (Exception ignored) {}
+        try { FileLogger.write(FileLogger.CAT_JOIN, msg); } catch (Exception ignored) {}
     }
 
     private static String recordFailure(String message) {
@@ -521,13 +697,47 @@ public class SilentJoin {
     private static String buildStatistics() {
         int total = newlyJoinedCount + alreadyJoinedCount + noTopCount
                 + invalidLinkCount + approvalCount + requestFailedCount;
-        return "[统计] 成功 " + newlyJoinedCount
+        String joinStatistics = "[统计] 成功 " + newlyJoinedCount
                 + "｜已加过 " + alreadyJoinedCount
                 + "｜无置顶 " + noTopCount
                 + "｜链接失效 " + invalidLinkCount
                 + "｜需要审批 " + approvalCount
                 + "｜请求失败 " + requestFailedCount
                 + "｜合计 " + total + "/" + target;
+        return waterGroups
+                ? joinStatistics + "\n" + buildWateringStatistics()
+                : joinStatistics;
+    }
+
+    static synchronized void resetWateringStatistics() {
+        wateredGroupCount = 0;
+        totalWateredGrams = 0;
+        remainingWaterEnergy = -1L;
+        wateringGramCounts.clear();
+    }
+
+    static synchronized void recordWateringSuccess(
+            int grams, long remainingEnergy) {
+        wateredGroupCount++;
+        totalWateredGrams += grams;
+        remainingWaterEnergy = remainingEnergy;
+        Integer count = wateringGramCounts.get(grams);
+        wateringGramCounts.put(grams, count == null ? 1 : count + 1);
+    }
+
+    static synchronized String buildWateringStatistics() {
+        StringBuilder amounts = new StringBuilder();
+        for (Map.Entry<Integer, Integer> entry
+                : wateringGramCounts.entrySet()) {
+            if (amounts.length() > 0) amounts.append("、");
+            amounts.append(entry.getKey()).append("g×")
+                    .append(entry.getValue()).append("群");
+        }
+        return "[浇水统计] 成功 " + wateredGroupCount + " 个群"
+                + "｜克数 " + (amounts.length() == 0 ? "无" : amounts)
+                + "｜总计 " + totalWateredGrams + "g"
+                + "｜剩余水量 " + (remainingWaterEnergy < 0L
+                ? "未获取" : remainingWaterEnergy + "g");
     }
 
     static String extractParam(String url, String key) {

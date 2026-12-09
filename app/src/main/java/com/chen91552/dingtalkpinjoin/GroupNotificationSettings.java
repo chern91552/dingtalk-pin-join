@@ -3,6 +3,8 @@ package com.chen91552.dingtalkpinjoin;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -157,7 +159,7 @@ public final class GroupNotificationSettings {
     }
 
     private static boolean isTransient(String error) {
-        String text = error == null ? "" : error.toLowerCase();
+        String text = error == null ? "" : error.toLowerCase(Locale.ROOT);
         return text.contains("1002")
                 || text.contains("系统繁忙")
                 || text.contains("timeout")

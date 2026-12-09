@@ -1,5 +1,6 @@
 package com.chen91552.dingtalkpinjoin;
 
+import android.app.Activity;
 import android.os.Handler;
 import android.os.Looper;
 import android.widget.Toast;
@@ -24,8 +25,9 @@ public class Toaster implements Runnable {
     @Override
     public void run() {
         try {
-            if (MainHook.topActivity != null) {
-                Toast.makeText(MainHook.topActivity, msg, Toast.LENGTH_SHORT).show();
+            Activity top = MainHook.getTopActivity();
+            if (top != null) {
+                Toast.makeText(top, msg, Toast.LENGTH_SHORT).show();
             }
         } catch (Exception ignored) {}
     }

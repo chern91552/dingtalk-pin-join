@@ -14,8 +14,8 @@ public class TopTracker extends XC_MethodHook {
     @Override
     protected void afterHookedMethod(MethodHookParam param) {
         try {
-            Activity act = (Activity) param.thisObject;
-            MainHook.topActivity = act;
+        Activity act = (Activity) param.thisObject;
+            MainHook.setTopActivity(act);
 
             Object conv = XposedHelpers.getObjectField(act, "T0");
             if (conv != null) {

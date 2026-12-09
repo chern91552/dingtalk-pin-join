@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="sharedpref" />
+    <exclude domain="files" />
+    <exclude domain="database" />
+</full-backup-content>

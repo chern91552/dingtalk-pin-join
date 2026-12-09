@@ -22,14 +22,16 @@ public class AutoConfirm extends XC_MethodHook implements Runnable {
     public static volatile boolean armed = false;
 
     private final Activity act;
-    private boolean shouldClick;
+    private final long taskId;
 
     public AutoConfirm() {
         this.act = null;
+        this.taskId = 0L;
     }
 
-    public AutoConfirm(Activity act) {
+    private AutoConfirm(Activity act, long taskId) {
         this.act = act;
+        this.taskId = taskId;
     }
 
     // ==================== XC_MethodHook ====================
@@ -43,9 +45,11 @@ public class AutoConfirm extends XC_MethodHook implements Runnable {
             // 手动打开确认页污染状态机（confirmSeenAt 只在循环内有意义，watchdog 也只在
             // running 时读它）。
             if (JoinLoop.running && armed) {
-                JoinLoop.confirmSeenAt = SystemClock.uptimeMillis();
+                long taskId = JoinLoop.getActiveTaskId();
+                if (!JoinLoop.isActive(taskId)) return;
+                JoinLoop.markConfirmSeen(taskId, SystemClock.uptimeMillis());
                 FileLogger.i(5, TAG, "onCreate captured (ARMED), starting worker");
-                new Thread(new AutoConfirm(confirmAct)).start();
+                new Thread(new AutoConfirm(confirmAct, taskId)).start();
             }
         } catch (Exception e) {
             FileLogger.i(5, TAG, "after ERR " + e);
@@ -56,14 +60,13 @@ public class AutoConfirm extends XC_MethodHook implements Runnable {
 
     @Override
     public void run() {
-        shouldClick = armed;
-
-        if (act == null) {
-            FileLogger.i(5, TAG, "worker: act null");
+        if (act == null || !armed || !JoinLoop.isActive(taskId)) {
+            FileLogger.i(5, TAG, "worker: task inactive or activity unavailable");
             return;
         }
 
         for (int i = 0; i < MAX_POLLS; i++) {
+            if (!armed || !JoinLoop.isActive(taskId)) return;
             // 早退：确认页已 finish 或 destroy（典型场景：已加过的群，确认页一闪就直接跳进
             // 群聊），不再傻等按钮 15s。这种情况下 onJoined 已由 watchdog 的 cid 变化推进，
             // worker 无需也不能再点任何东西。
@@ -79,9 +82,9 @@ public class AutoConfirm extends XC_MethodHook implements Runnable {
                 if (errResId > 0) {
                     View errView = act.findViewById(errResId);
                     if (errView != null && errView.getVisibility() == View.VISIBLE) {
-                        if (JoinLoop.running) {
+                        if (JoinLoop.isActive(taskId)) {
                             FileLogger.i(5, TAG, "detected expired QR code page; stopping");
-                            JoinLoop.stop("群二维码已过期");
+                            JoinLoop.stop(taskId, "群二维码已过期");
                         }
                         return;
                     }
@@ -124,7 +127,7 @@ public class AutoConfirm extends XC_MethodHook implements Runnable {
 
                 if (jvt == onlyMaster) {
                     FileLogger.i(5, TAG, "needs approval (ONLY_MASTER); stopping loop");
-                    JoinLoop.stop("该群需要管理员审批");
+                    JoinLoop.stop(taskId, "该群需要管理员审批");
                     return;
                 }
             }
@@ -132,17 +135,19 @@ public class AutoConfirm extends XC_MethodHook implements Runnable {
             FileLogger.i(5, TAG, "decide: c0 null, click anyway");
         }
 
-        if (!shouldClick) {
+        if (!armed || !JoinLoop.isActive(taskId)) {
             FileLogger.i(5, TAG, "dry-run: would click confirm button now (not armed, skipping)");
             return;
         }
 
         FileLogger.i(5, TAG, "auto-clicking confirm button");
 
-        // 在主线程执行点击
-        btn.post(() -> btn.performClick());
-
-        // 推进状态机
-        JoinLoop.advanceFrom(act);
+        // 点击只负责发起加群；由 watchdog 在聊天页 CID 真正变化后推进状态机。
+        btn.post(() -> {
+            if (armed && JoinLoop.isActive(taskId)
+                    && !act.isFinishing() && !act.isDestroyed()) {
+                btn.performClick();
+            }
+        });
     }
 }

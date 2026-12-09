@@ -16,8 +16,9 @@ import java.util.Locale;
 /**
  * 文件日志系统
  * <p>
- * 两个分类：
- * 2 = summary（摘要日志：开始/每个群/完成/停止原因，只写文件不打 logcat），
+ * 三个分类：
+ * 2 = join（加群摘要日志），
+ * 3 = forest（查证查水摘要日志），
  * 5 = system（详细调试日志）
  * <p>
  * 日志文件按日期切分，自动清理非当日文件。
@@ -25,10 +26,14 @@ import java.util.Locale;
 public class FileLogger {
 
     // 日志分类
-    public static final int CAT_SUMMARY = 2;
+    public static final int CAT_JOIN = 2;
+    public static final int CAT_CERTIFICATE = 3;
+    public static final int CAT_SUMMARY = CAT_JOIN;
     public static final int CAT_SYSTEM = 5;
 
-    private static final String NAME_SUMMARY = "summary";
+    private static final String NAME_JOIN = "join";
+    private static final String NAME_FOREST = "forest";
+    private static final String LEGACY_NAME_CERTIFICATE = "certificate";
     private static final String NAME_SYSTEM = "system";
 
     /** 日志保留天数（含当天），早于此的旧日志在 init 时清理。 */
@@ -43,14 +48,18 @@ public class FileLogger {
             "==================================================",
     };
 
-    private static final SimpleDateFormat DATE_FMT =
-            new SimpleDateFormat("yyyyMMdd", Locale.getDefault());
-    private static final SimpleDateFormat TIME_FMT =
-            new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
+    private static String formatDate(Date date) {
+        return new SimpleDateFormat("yyyyMMdd", Locale.getDefault()).format(date);
+    }
+
+    private static String formatTime(Date date) {
+        return new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(date);
+    }
 
     private static String logDir;
     private static String currentDate;
-    private static FileWriter summaryWriter;
+    private static FileWriter joinWriter;
+    private static FileWriter certificateWriter;
     private static FileWriter systemWriter;
 
     /**
@@ -64,10 +73,14 @@ public class FileLogger {
 
         // 清理超过保留天数的日志文件（保留近 RETAIN_DAYS 天，含今天）
         try {
-            String cutoff = DATE_FMT.format(
+            String cutoff = formatDate(
                     new Date(System.currentTimeMillis() - (RETAIN_DAYS - 1L) * 86400000L));
             File[] files = d.listFiles((f, name) ->
-                    name.startsWith(NAME_SUMMARY + "_") || name.startsWith(NAME_SYSTEM + "_"));
+                    name.startsWith(NAME_JOIN + "_")
+                            || name.startsWith(NAME_FOREST + "_")
+                            || name.startsWith(LEGACY_NAME_CERTIFICATE + "_")
+                            || name.startsWith("summary_")
+                            || name.startsWith(NAME_SYSTEM + "_"));
             if (files != null) {
                 for (File f : files) {
                     String name = f.getName();
@@ -83,13 +96,14 @@ public class FileLogger {
             }
         } catch (Exception ignored) {}
 
-        openWriters(DATE_FMT.format(new Date()));
+        openWriters(formatDate(new Date()));
     }
 
     private static synchronized void openWriters(String date) {
         closeAll();
         currentDate = date;
-        summaryWriter = openWriter(NAME_SUMMARY, date);
+        joinWriter = openWriter(NAME_JOIN, date);
+        certificateWriter = openWriter(NAME_FOREST, date);
         systemWriter = openWriter(NAME_SYSTEM, date);
     }
 
@@ -111,7 +125,8 @@ public class FileLogger {
     }
 
     private static synchronized void closeAll() {
-        summaryWriter = closeWriter(summaryWriter);
+        joinWriter = closeWriter(joinWriter);
+        certificateWriter = closeWriter(certificateWriter);
         systemWriter = closeWriter(systemWriter);
     }
 
@@ -131,15 +146,22 @@ public class FileLogger {
 
         try {
             // 日期切换
-            String today = DATE_FMT.format(new Date());
+            String today = formatDate(new Date());
             if (!today.equals(currentDate)) {
                 openWriters(today);
             }
 
-            FileWriter w = (cat == CAT_SUMMARY) ? summaryWriter : systemWriter;
+            FileWriter w;
+            if (cat == CAT_JOIN) {
+                w = joinWriter;
+            } else if (cat == CAT_CERTIFICATE) {
+                w = certificateWriter;
+            } else {
+                w = systemWriter;
+            }
             if (w == null) return;
 
-            String time = TIME_FMT.format(new Date());
+            String time = formatTime(new Date());
             w.write(time + "  " + msg + "\n");
             w.flush();
         } catch (Exception ignored) {}
@@ -169,13 +191,18 @@ public class FileLogger {
         if (logDir == null) return dates;
 
         String prefix = categoryName(cat) + "_";
+        String legacyPrefix = LEGACY_NAME_CERTIFICATE + "_";
         File[] files = new File(logDir).listFiles((dir, name) ->
-                name.startsWith(prefix) && name.endsWith(".log"));
+                (name.startsWith(prefix)
+                        || (cat == CAT_CERTIFICATE && name.startsWith(legacyPrefix)))
+                        && name.endsWith(".log"));
         if (files != null) {
             for (File file : files) {
                 String name = file.getName();
-                String date = name.substring(prefix.length(), name.length() - 4);
-                if (date.matches("\\d{8}")) dates.add(date);
+                int prefixLength = name.startsWith(prefix)
+                        ? prefix.length() : legacyPrefix.length();
+                String date = name.substring(prefixLength, name.length() - 4);
+                if (date.matches("\\d{8}") && !dates.contains(date)) dates.add(date);
             }
         }
         Collections.sort(dates, Collections.reverseOrder());
@@ -189,6 +216,9 @@ public class FileLogger {
         if (logDir == null || date == null || !date.matches("\\d{8}")) return "";
 
         File file = new File(logDir, categoryName(cat) + "_" + date + ".log");
+        if (!file.isFile() && cat == CAT_CERTIFICATE) {
+            file = new File(logDir, LEGACY_NAME_CERTIFICATE + "_" + date + ".log");
+        }
         if (!file.isFile()) return "";
 
         StringBuilder content = new StringBuilder((int) Math.min(file.length(), 1024 * 1024));
@@ -205,7 +235,14 @@ public class FileLogger {
         }
     }
 
+    public static synchronized File getDataDir() {
+        if (logDir == null) return null;
+        return new File(logDir).getParentFile();
+    }
+
     private static String categoryName(int cat) {
-        return cat == CAT_SUMMARY ? NAME_SUMMARY : NAME_SYSTEM;
+        if (cat == CAT_JOIN) return NAME_JOIN;
+        if (cat == CAT_CERTIFICATE) return NAME_FOREST;
+        return NAME_SYSTEM;
     }
 }

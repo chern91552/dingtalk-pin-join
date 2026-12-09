@@ -21,7 +21,7 @@ public class ActivityTracker implements Application.ActivityLifecycleCallbacks {
 
     @Override
     public void onActivityResumed(Activity activity) {
-        MainHook.topActivity = activity;
+        MainHook.setTopActivity(activity);
 
         // 若是聊天页，顺便刷新 curCid/curName（覆盖 TopTracker hook 未触发的情况）
         try {

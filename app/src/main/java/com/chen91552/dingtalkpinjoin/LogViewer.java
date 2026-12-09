@@ -5,13 +5,18 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.text.Editable;
 import android.text.Spannable;
 import android.text.SpannableString;
 import android.text.TextWatcher;
+import android.text.method.LinkMovementMethod;
 import android.text.style.BackgroundColorSpan;
 import android.text.style.ForegroundColorSpan;
+import android.text.style.URLSpan;
+import android.text.util.Linkify;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -20,6 +25,8 @@ import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -38,13 +45,19 @@ import java.util.regex.Pattern;
  */
 public final class LogViewer implements View.OnClickListener {
 
+    private static final String PREFS_NAME = "pinjoin_ui";
+    private static final String PREF_LAST_FEATURE_CATEGORY =
+            "last_feature_log_category";
     private static final Pattern SECRET_PATTERN =
             Pattern.compile("(?i)(code|token)=([^\\s&]+)");
+    private static final Pattern DINGTALK_LINK_PATTERN =
+            Pattern.compile("dingtalk://[^\\s]+");
 
     private final Activity activity;
     private final List<Integer> matches = new ArrayList<>();
 
     private int matchIndex = -1;
+    private int logCategory = FileLogger.CAT_JOIN;
     private String logText = "";
     private Spinner dateSpinner;
     private EditText searchInput;
@@ -54,6 +67,25 @@ public final class LogViewer implements View.OnClickListener {
 
     public LogViewer(Activity activity) {
         this.activity = activity;
+        this.logCategory = preferredCategory(activity);
+    }
+
+    static void rememberFeatureCategory(Context context, int category) {
+        if (context == null) return;
+        int value = category == FileLogger.CAT_CERTIFICATE
+                ? FileLogger.CAT_CERTIFICATE : FileLogger.CAT_JOIN;
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(PREF_LAST_FEATURE_CATEGORY, value)
+                .apply();
+    }
+
+    private static int preferredCategory(Context context) {
+        int category = context.getSharedPreferences(
+                        PREFS_NAME, Context.MODE_PRIVATE)
+                .getInt(PREF_LAST_FEATURE_CATEGORY, FileLogger.CAT_JOIN);
+        return category == FileLogger.CAT_CERTIFICATE
+                ? FileLogger.CAT_CERTIFICATE : FileLogger.CAT_JOIN;
     }
 
     @Override
@@ -66,6 +98,25 @@ public final class LogViewer implements View.OnClickListener {
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(12);
         root.setPadding(pad, dp(4), pad, 0);
+
+        RadioGroup typeGroup = new RadioGroup(activity);
+        typeGroup.setOrientation(LinearLayout.HORIZONTAL);
+        RadioButton joinType = new RadioButton(activity);
+        joinType.setId(View.generateViewId());
+        joinType.setText("加群日志");
+        RadioButton forestType = new RadioButton(activity);
+        forestType.setId(View.generateViewId());
+        forestType.setText("查证查水日志");
+        typeGroup.addView(joinType, new RadioGroup.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        typeGroup.addView(forestType, new RadioGroup.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (logCategory == FileLogger.CAT_CERTIFICATE) {
+            forestType.setChecked(true);
+        } else {
+            joinType.setChecked(true);
+        }
+        root.addView(typeGroup);
 
         LinearLayout dateRow = new LinearLayout(activity);
         dateRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -106,6 +157,8 @@ public final class LogViewer implements View.OnClickListener {
         contentView.setTextSize(12);
         contentView.setTypeface(Typeface.MONOSPACE);
         contentView.setTextIsSelectable(true);
+        contentView.setLinksClickable(true);
+        contentView.setMovementMethod(LinkMovementMethod.getInstance());
         contentView.setPadding(dp(8), dp(8), dp(8), dp(8));
 
         contentScroll = new ScrollView(activity);
@@ -130,12 +183,23 @@ public final class LogViewer implements View.OnClickListener {
         root.addView(actions);
 
         AlertDialog dialog = new AlertDialog.Builder(activity)
-                .setTitle("运行摘要")
+                .setTitle("运行日志")
                 .setView(root)
                 .setNegativeButton("关闭", null)
                 .create();
 
-        dateSpinner.setOnItemSelectedListener(new SimpleItemSelectedListener(this::loadContent));
+        typeGroup.setOnCheckedChangeListener((group, checkedId) -> {
+            int selectedCategory = checkedId == forestType.getId()
+                    ? FileLogger.CAT_CERTIFICATE : FileLogger.CAT_JOIN;
+            if (logCategory == selectedCategory
+                    && dateSpinner.getAdapter() != null) {
+                return;
+            }
+            logCategory = selectedCategory;
+            refreshDatesAndContent();
+        });
+        dateSpinner.setOnItemSelectedListener(
+                new SimpleItemSelectedListener(this::loadContent));
         searchInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
@@ -162,7 +226,7 @@ public final class LogViewer implements View.OnClickListener {
     }
 
     private void refreshDatesAndContent() {
-        List<String> dates = FileLogger.listAvailableDates(FileLogger.CAT_SUMMARY);
+        List<String> dates = FileLogger.listAvailableDates(logCategory);
         if (dates.isEmpty()) {
             dates.add(new SimpleDateFormat("yyyyMMdd", Locale.getDefault()).format(new Date()));
         }
@@ -177,7 +241,7 @@ public final class LogViewer implements View.OnClickListener {
         Object selected = dateSpinner.getSelectedItem();
         if (selected == null) return;
 
-        String raw = FileLogger.readAll(FileLogger.CAT_SUMMARY, selected.toString());
+        String raw = FileLogger.readAll(logCategory, selected.toString());
         logText = redactSecrets(raw);
         if (logText.isEmpty()) logText = "当天暂无日志";
         contentView.setText(logText);
@@ -213,7 +277,9 @@ public final class LogViewer implements View.OnClickListener {
     private void renderMatch() {
         String query = searchInput.getText().toString();
         if (matchIndex < 0 || matches.isEmpty() || query.isEmpty()) {
-            contentView.setText(logText);
+            SpannableString linked = new SpannableString(logText);
+            addLogLinks(linked);
+            contentView.setText(linked);
             matchStatus.setText(query.isEmpty() ? "" : "未找到");
             return;
         }
@@ -225,6 +291,7 @@ public final class LogViewer implements View.OnClickListener {
                 start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
         highlighted.setSpan(new ForegroundColorSpan(0xFF000000),
                 start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        addLogLinks(highlighted);
         contentView.setText(highlighted);
         matchStatus.setText((matchIndex + 1) + "/" + matches.size());
         contentView.post(() -> {
@@ -243,14 +310,64 @@ public final class LogViewer implements View.OnClickListener {
         Toast.makeText(activity, "日志已复制", Toast.LENGTH_SHORT).show();
     }
 
-    private String redactSecrets(String text) {
-        Matcher matcher = SECRET_PATTERN.matcher(text);
-        StringBuffer result = new StringBuffer();
-        while (matcher.find()) {
-            matcher.appendReplacement(result, matcher.group(1) + "=***");
+    private void addLogLinks(Spannable text) {
+        Linkify.addLinks(text, Linkify.WEB_URLS);
+        Linkify.addLinks(text, DINGTALK_LINK_PATTERN, "");
+        URLSpan[] links = text.getSpans(0, text.length(), URLSpan.class);
+        String content = text.toString();
+        for (URLSpan link : links) {
+            int start = text.getSpanStart(link);
+            int end = text.getSpanEnd(link);
+            int lineStart = content.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+            String prefix = content.substring(lineStart, start);
+            if (!prefix.contains("[最后加群链接]")) continue;
+            String url = link.getURL();
+            int flags = text.getSpanFlags(link);
+            text.removeSpan(link);
+            text.setSpan(new URLSpan(url) {
+                @Override
+                public void onClick(View widget) {
+                    openInDingTalk(url);
+                }
+            }, start, end, flags);
         }
-        matcher.appendTail(result);
-        return result.toString();
+    }
+
+    private void openInDingTalk(String url) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.setPackage("com.alibaba.android.rimet");
+            activity.startActivity(intent);
+        } catch (Throwable ignored) {
+            try {
+                activity.startActivity(
+                        new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            } catch (Throwable error) {
+                Toast.makeText(activity, "无法打开加群链接", Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    private String redactSecrets(String text) {
+        String[] lines = text.split("\n", -1);
+        StringBuilder output = new StringBuilder(text.length());
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            if (line.contains("[最后加群链接]")) {
+                output.append(line);
+            } else {
+                Matcher matcher = SECRET_PATTERN.matcher(line);
+                StringBuffer redacted = new StringBuffer();
+                while (matcher.find()) {
+                    matcher.appendReplacement(
+                            redacted, matcher.group(1) + "=***");
+                }
+                matcher.appendTail(redacted);
+                output.append(redacted);
+            }
+            if (i + 1 < lines.length) output.append('\n');
+        }
+        return output.toString();
     }
 
     private Button button(String text) {
