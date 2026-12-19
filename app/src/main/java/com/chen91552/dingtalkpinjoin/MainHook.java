@@ -165,17 +165,17 @@ public class MainHook implements IXposedHookLoadPackage {
         try {
             ViewGroup container = findBestContainer(act.getWindow().getDecorView());
             if (container == null) return;
-            // 用 tag 防重复注入
-            if ("pinjoin_injected".equals(container.getTag())) return;
-            container.setTag("pinjoin_injected");
-
             String cid = getCidFromActivity(act, cls);
             if (cid == null || cid.isEmpty()) return;
+
+            // 只标记模块自己创建的视图，不覆盖钉钉容器的 tag。
+            if (container.findViewWithTag("pinjoin_injected") != null) return;
 
             boolean dark = isDarkMode(act);
 
             int dp8 = dp(act, 8);
             LinearLayout featureRow = new LinearLayout(act);
+            featureRow.setTag("pinjoin_injected");
             featureRow.setOrientation(LinearLayout.HORIZONTAL);
             featureRow.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
             featureRow.setPadding(dp(act, 4), dp(act, 4), dp(act, 4), dp(act, 4));

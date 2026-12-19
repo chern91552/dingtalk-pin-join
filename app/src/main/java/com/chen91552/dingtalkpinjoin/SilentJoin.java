@@ -1,5 +1,8 @@
 package com.chen91552.dingtalkpinjoin;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -7,6 +10,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 import de.robv.android.xposed.XposedHelpers;
+import com.cwj.dingtalksticker.WxPusher;
 
 public class SilentJoin {
 
@@ -133,6 +137,7 @@ public class SilentJoin {
         summary("[停止] " + msg);
         summary(buildStatistics());
         summary(lastJoinedLinkSummary());
+        WxPusher.notifyJoinFinished(msg + "\n" + buildStatistics(), waterGroups);
         log(msg);
         notifyStatusChanged();
         Toaster.show("静默加群已停止");
@@ -153,6 +158,8 @@ public class SilentJoin {
         summary("[终止] 静默加群任务异常终止");
         summary(buildStatistics());
         summary(lastJoinedLinkSummary());
+        WxPusher.notifyJoinFinished(
+                "静默加群异常：" + msg + "\n" + buildStatistics(), waterGroups);
         notifyStatusChanged();
         Toaster.show("⚠️ 静默加群异常：" + msg + "（已成功 " + joinedCount + " 个）");
     }
@@ -575,6 +582,7 @@ public class SilentJoin {
         summary("[完成] " + msg);
         summary(buildStatistics());
         summary(lastJoinedLinkSummary());
+        WxPusher.notifyJoinFinished(msg + "\n" + buildStatistics(), waterGroups);
         Toaster.show("✅ " + msg);
         log(msg);
         notifyStatusChanged();
@@ -727,11 +735,12 @@ public class SilentJoin {
 
     static synchronized String buildWateringStatistics() {
         StringBuilder amounts = new StringBuilder();
-        for (Map.Entry<Integer, Integer> entry
-                : wateringGramCounts.entrySet()) {
+        List<Integer> gramsValues = new ArrayList<>(wateringGramCounts.keySet());
+        Collections.sort(gramsValues, Collections.reverseOrder());
+        for (Integer grams : gramsValues) {
             if (amounts.length() > 0) amounts.append("、");
-            amounts.append(entry.getKey()).append("g×")
-                    .append(entry.getValue()).append("群");
+            amounts.append(grams).append("g×")
+                    .append(wateringGramCounts.get(grams)).append("群");
         }
         return "[浇水统计] 成功 " + wateredGroupCount + " 个群"
                 + "｜克数 " + (amounts.length() == 0 ? "无" : amounts)

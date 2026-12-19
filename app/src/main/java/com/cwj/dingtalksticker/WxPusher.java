@@ -4,6 +4,9 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Log;
 
+import com.chen91552.dingtalkpinjoin.FileLogger;
+import com.chen91552.dingtalkpinjoin.RemainingWaterQuery;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -15,12 +18,15 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
+import java.text.SimpleDateFormat;
+import java.util.Calendar;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * WxPusher standard and simple-message client.
@@ -44,15 +50,16 @@ public final class WxPusher {
     static final String TASK_CHARITY_TREE = "charity_tree";
     static final String TASK_JOIN_GROUP = "join_group";
     static final String TASK_GROUP_OPS = "group_ops";
-    private static final String CONFIG_SECTION = "wxPusher";
-    private static final String CONFIG_TASKS = "tasks";
-    private static final String[] TASK_KEYS = {
-            TASK_DAILY_WATER, TASK_SINGLE_WATER, TASK_AUTO_STICKER,
-            TASK_STATISTICS, TASK_CHARITY_TREE, TASK_JOIN_GROUP, TASK_GROUP_OPS
-    };
-
-    private static final String TAG = "DingSticker";
-    private static final String LOG_TAG = "WxPusher";
+    static final String TASK_JOIN_WATERING = "join_watering";
+    static final String TASK_PINNED_AUDIT = "pinned_audit";
+    static final String TASK_EVERGREEN_AUDIT = "evergreen_audit";
+    static final String TASK_WATER_AUDIT = "water_audit";
+    static final String TASK_DAILY_REMAINING_WATER = "daily_remaining_water";
+    static final String KEY_DAILY_WATER_HOUR = "daily_water_hour";
+    static final String KEY_DAILY_WATER_MINUTE = "daily_water_minute";
+    private static final String KEY_DAILY_WATER_LAST_SENT = "daily_water_last_sent";
+    private static final String KEY_DAILY_WATER_LAST_ATTEMPT = "daily_water_last_attempt";
+    private static final String TAG = "PinJoin";
     private static final String STANDARD_API = "https://wxpusher.zjiecode.com/api/send/message";
     private static final String SIMPLE_API = "https://wxpusher.zjiecode.com/api/send/message/";
     private static final Object DAILY_WATER_LOCK = new Object();
@@ -62,10 +69,113 @@ public final class WxPusher {
     private static final Set<String> activeTasks = new HashSet<>();
     private static final int MAX_DETAIL_BUFFER = 12000;
     private static volatile boolean configReady;
+    private static volatile Context appContext;
     private static boolean dailyWaterActive;
     private static boolean dailyWaterHadFailure;
+    private static final AtomicBoolean dailyRemainingWaterInFlight = new AtomicBoolean();
+    private static final long DAILY_RETRY_COOLDOWN_MS = 30L * 60L * 1000L;
 
     private WxPusher() {}
+
+    public static void initialize(Context context) {
+        if (context != null) appContext = context.getApplicationContext();
+    }
+
+    /** Opportunistically runs the once-a-day balance push while DingTalk is alive. */
+    public static void onHostActivityResumed(Context context) {
+        if (context == null) return;
+        initialize(context);
+        SharedPreferences prefs = preferences(context);
+        if (!prefs.getBoolean(KEY_ENABLED, false)
+                || !prefs.getBoolean("task_" + TASK_DAILY_REMAINING_WATER, false)) {
+            return;
+        }
+        if (!hasDeliveryConfig(prefs)) return;
+
+        long now = System.currentTimeMillis();
+        String today = dayKey(now);
+        if (today.equals(prefs.getString(KEY_DAILY_WATER_LAST_SENT, ""))) return;
+
+        Calendar calendar = Calendar.getInstance();
+        calendar.setTimeInMillis(now);
+        int currentMinutes = calendar.get(Calendar.HOUR_OF_DAY) * 60
+                + calendar.get(Calendar.MINUTE);
+        int configuredMinutes = prefs.getInt(KEY_DAILY_WATER_HOUR, 20) * 60
+                + prefs.getInt(KEY_DAILY_WATER_MINUTE, 0);
+        if (currentMinutes < configuredMinutes) return;
+
+        long lastAttempt = prefs.getLong(KEY_DAILY_WATER_LAST_ATTEMPT, 0L);
+        if (now - lastAttempt < DAILY_RETRY_COOLDOWN_MS) return;
+        if (!dailyRemainingWaterInFlight.compareAndSet(false, true)) return;
+        prefs.edit().putLong(KEY_DAILY_WATER_LAST_ATTEMPT, now).apply();
+
+        RemainingWaterQuery.query(context, new RemainingWaterQuery.Callback() {
+            @Override
+            public void onSuccess(long remainingGrams) {
+                String content = "今日绑定支付宝的蚂蚁森林剩余水量："
+                        + remainingGrams + "g";
+                sendAsync(TASK_DAILY_REMAINING_WATER, content, false, sent -> {
+                    if (sent) {
+                        preferences(context).edit()
+                                .putString(KEY_DAILY_WATER_LAST_SENT,
+                                        dayKey(System.currentTimeMillis()))
+                                .commit();
+                    }
+                    dailyRemainingWaterInFlight.set(false);
+                });
+            }
+
+            @Override
+            public void onFailure(String reason) {
+                log("每日剩余水量查询失败: " + reason);
+                dailyRemainingWaterInFlight.set(false);
+            }
+        });
+    }
+
+    private static String dayKey(long timestamp) {
+        return new SimpleDateFormat("yyyy-MM-dd", Locale.ROOT)
+                .format(new Date(timestamp));
+    }
+
+    private static boolean hasDeliveryConfig(SharedPreferences prefs) {
+        if (MODE_SIMPLE.equals(prefs.getString(KEY_MODE, MODE_STANDARD))) {
+            String spt = prefs.getString(KEY_SPT, "");
+            return spt != null && !spt.trim().isEmpty();
+        }
+        String appToken = prefs.getString(KEY_APP_TOKEN, "");
+        String uid = prefs.getString(KEY_UID, "");
+        return appToken != null && uid != null
+                && !appToken.trim().isEmpty() && !uid.trim().isEmpty();
+    }
+
+    public static void notifyJoinFinished(String content, boolean includedWatering) {
+        sendForAnyEnabled(content,
+                includedWatering
+                        ? new String[]{TASK_JOIN_GROUP, TASK_JOIN_WATERING}
+                        : new String[]{TASK_JOIN_GROUP});
+    }
+
+    public static void notifyForestFinished(
+            String content, boolean evergreenMode, boolean waterRankMode) {
+        String task = waterRankMode
+                ? TASK_WATER_AUDIT
+                : evergreenMode ? TASK_EVERGREEN_AUDIT : TASK_PINNED_AUDIT;
+        sendForAnyEnabled(content, new String[]{task});
+    }
+
+    private static void sendForAnyEnabled(String content, String[] tasks) {
+        Context context = currentContext();
+        if (context == null || tasks == null) return;
+        SharedPreferences prefs = preferences(context);
+        for (String task : tasks) {
+            if (prefs.getBoolean("task_" + task, false)) {
+                // Pick the first matching trigger so one task produces at most one push.
+                sendAsync(task, content);
+                return;
+            }
+        }
+    }
 
     public static void onTaskLog(String content) {
         if (content == null) return;
@@ -439,137 +549,47 @@ public final class WxPusher {
     }
 
     static SharedPreferences preferences(Context context) {
-        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        synchronized (WxPusher.class) {
-            JSONObject root = readModuleConfig();
-            if (root == null) return prefs;
-            configReady = true;
-
-            JSONObject config = root.optJSONObject(CONFIG_SECTION);
-            if (config == null) {
-                savePreferencesToConfig(prefs, root);
-                return prefs;
-            }
-
-            String mode = config.optString(KEY_MODE,
-                    prefs.getString(KEY_MODE, MODE_STANDARD));
-            if (!MODE_SIMPLE.equals(mode)) mode = MODE_STANDARD;
-
-            SharedPreferences.Editor editor = prefs.edit()
-                    .putBoolean(KEY_ENABLED,
-                            config.optBoolean(KEY_ENABLED,
-                                    prefs.getBoolean(KEY_ENABLED, false)))
-                    .putString(KEY_MODE, mode)
-                    .putString(KEY_APP_TOKEN,
-                            config.optString("appToken",
-                                    prefs.getString(KEY_APP_TOKEN, "")))
-                    .putString(KEY_UID,
-                            config.optString(KEY_UID, prefs.getString(KEY_UID, "")))
-                    .putString(KEY_SPT,
-                            config.optString(KEY_SPT, prefs.getString(KEY_SPT, "")));
-
-            JSONObject tasks = config.optJSONObject(CONFIG_TASKS);
-            if (tasks != null) {
-                for (String task : TASK_KEYS) {
-                    editor.putBoolean("task_" + task,
-                            tasks.optBoolean(task,
-                                    prefs.getBoolean("task_" + task, false)));
-                }
-            }
-            editor.apply();
-        }
-        return prefs;
-    }
-
-    static boolean savePreferencesToConfig(Context context) {
-        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        synchronized (WxPusher.class) {
-            JSONObject root = readModuleConfig();
-            return root != null && savePreferencesToConfig(prefs, root);
-        }
-    }
-
-    private static boolean savePreferencesToConfig(
-            SharedPreferences prefs, JSONObject root) {
-        try {
-            JSONObject config = new JSONObject();
-            config.put(KEY_ENABLED, prefs.getBoolean(KEY_ENABLED, false));
-            config.put(KEY_MODE, prefs.getString(KEY_MODE, MODE_STANDARD));
-            config.put("appToken", prefs.getString(KEY_APP_TOKEN, ""));
-            config.put(KEY_UID, prefs.getString(KEY_UID, ""));
-            config.put(KEY_SPT, prefs.getString(KEY_SPT, ""));
-
-            JSONObject tasks = new JSONObject();
-            for (String task : TASK_KEYS) {
-                tasks.put(task, prefs.getBoolean("task_" + task, false));
-            }
-            config.put(CONFIG_TASKS, tasks);
-            root.put(CONFIG_SECTION, config);
-            return writeModuleConfig(root);
-        } catch (Throwable error) {
-            log("配置文件保存失败: " + error.getClass().getSimpleName());
-            return false;
-        }
-    }
-
-    private static JSONObject readModuleConfig() {
-        try {
-            Object config = moduleConfig();
-            if (config == null) return null;
-            Method read = config.getClass().getMethod("llIlIlIIl");
-            String json = (String) read.invoke(config);
-            return json == null || json.trim().isEmpty()
-                    ? new JSONObject() : new JSONObject(json);
-        } catch (Throwable error) {
-            Log.w(TAG, "[WXPUSHER] 配置文件读取失败: "
-                    + error.getClass().getSimpleName());
-            return null;
-        }
-    }
-
-    private static boolean writeModuleConfig(JSONObject root) {
-        try {
-            Object config = moduleConfig();
-            if (config == null) return false;
-            Method write = config.getClass().getMethod("n", String.class);
-            write.invoke(config, root.toString(2));
-            log("配置已同步到 config.json");
-            return true;
-        } catch (Throwable error) {
-            log("配置文件保存失败: " + error.getClass().getSimpleName());
-            return false;
-        }
-    }
-
-    private static Object moduleConfig() {
-        try {
-            Class<?> mainHook = Class.forName("com.cwj.dingtalksticker.MainHook");
-            return mainHook.getMethod("getConfig").invoke(null);
-        } catch (Throwable ignored) {
-            return null;
-        }
+        initialize(context);
+        configReady = true;
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
     public static void sendAsync(final String task, final String content) {
-        sendAsync(task, content, false);
+        sendAsync(task, content, false, null);
     }
 
     public static void sendTestAsync(final String content) {
-        sendAsync("", content, true);
+        sendAsync("", content, true, null);
     }
 
-    private static void sendAsync(final String task, final String content, boolean force) {
-        if (content == null || content.trim().isEmpty()) return;
+    private interface DeliveryCallback {
+        void onComplete(boolean success);
+    }
+
+    private static void sendAsync(
+            final String task, final String content, boolean force,
+            DeliveryCallback callback) {
+        if (content == null || content.trim().isEmpty()) {
+            complete(callback, false);
+            return;
+        }
 
         final Context context = currentContext();
         if (context == null) {
             log("skip: application unavailable");
+            complete(callback, false);
             return;
         }
 
         SharedPreferences prefs = preferences(context);
-        if (!force && !prefs.getBoolean(KEY_ENABLED, false)) return;
-        if (!force && !prefs.getBoolean("task_" + task, false)) return;
+        if (!force && !prefs.getBoolean(KEY_ENABLED, false)) {
+            complete(callback, false);
+            return;
+        }
+        if (!force && !prefs.getBoolean("task_" + task, false)) {
+            complete(callback, false);
+            return;
+        }
 
         final String mode = prefs.getString(KEY_MODE, MODE_STANDARD);
         final String taskName = force ? "测试推送" : taskLabel(task);
@@ -577,11 +597,13 @@ public final class WxPusher {
             final String spt = prefs.getString(KEY_SPT, "");
             if (spt == null || spt.trim().isEmpty()) {
                 log("通知未发送: 极简推送 SPT 未配置");
+                complete(callback, false);
                 return;
             }
             final String payload = limitContent(content, 500);
             log("开始发送通知: 模式=极简, 任务=" + taskName);
-            new Thread(() -> sendSimple(spt.trim(), payload), "sen-wxpusher").start();
+            new Thread(() -> complete(callback,
+                    sendSimple(spt.trim(), payload)), "sen-wxpusher").start();
             return;
         }
 
@@ -590,15 +612,17 @@ public final class WxPusher {
         if (appToken == null || uid == null
                 || appToken.trim().isEmpty() || uid.trim().isEmpty()) {
             log("通知未发送: 标准推送 AppToken 或 UID 未配置");
+            complete(callback, false);
             return;
         }
         final String payload = limitContent(content, 8000);
         log("开始发送通知: 模式=标准, 任务=" + taskName);
-        new Thread(() -> sendStandard(appToken.trim(), uid.trim(), payload),
+        new Thread(() -> complete(callback,
+                        sendStandard(appToken.trim(), uid.trim(), payload)),
                 "sen-wxpusher").start();
     }
 
-    private static void sendStandard(String appToken, String uid, String content) {
+    private static boolean sendStandard(String appToken, String uid, String content) {
         HttpURLConnection connection = null;
         try {
             JSONObject body = new JSONObject();
@@ -632,15 +656,16 @@ public final class WxPusher {
             }
             log(success ? "通知发送成功: 模式=标准"
                     : "通知发送失败: 模式=标准, HTTP=" + httpCode);
+            return success;
         } catch (Throwable error) {
-            log("通知发送失败: 模式=标准, " + error.getClass().getSimpleName() + ": "
-                    + String.valueOf(error.getMessage()));
+            log("通知发送失败: 模式=标准, " + error.getClass().getSimpleName());
+            return false;
         } finally {
             if (connection != null) connection.disconnect();
         }
     }
 
-    private static void sendSimple(String spt, String content) {
+    private static boolean sendSimple(String spt, String content) {
         HttpURLConnection connection = null;
         try {
             String encoded = URLEncoder.encode(content, StandardCharsets.UTF_8.name())
@@ -663,11 +688,21 @@ public final class WxPusher {
             }
             log(success ? "通知发送成功: 模式=极简"
                     : "通知发送失败: 模式=极简, HTTP=" + httpCode);
+            return success;
         } catch (Throwable error) {
-            log("通知发送失败: 模式=极简, " + error.getClass().getSimpleName() + ": "
-                    + String.valueOf(error.getMessage()));
+            log("通知发送失败: 模式=极简, " + error.getClass().getSimpleName());
+            return false;
         } finally {
             if (connection != null) connection.disconnect();
+        }
+    }
+
+    private static void complete(DeliveryCallback callback, boolean success) {
+        if (callback == null) return;
+        try {
+            callback.onComplete(success);
+        } catch (Throwable error) {
+            log("通知回调失败: " + error);
         }
     }
 
@@ -695,14 +730,8 @@ public final class WxPusher {
     }
 
     private static Context currentContext() {
-        try {
-            Class<?> mainHook = Class.forName("com.cwj.dingtalksticker.MainHook");
-            Field field = mainHook.getDeclaredField("appContext");
-            field.setAccessible(true);
-            Context context = (Context) field.get(null);
-            if (context != null) return context;
-        } catch (Throwable ignored) {
-        }
+        Context cachedContext = appContext;
+        if (cachedContext != null) return cachedContext;
         try {
             Class<?> activityThread = Class.forName("android.app.ActivityThread");
             return (Context) activityThread.getMethod("currentApplication").invoke(null);
@@ -719,15 +748,18 @@ public final class WxPusher {
         if (TASK_CHARITY_TREE.equals(task)) return "公益树";
         if (TASK_JOIN_GROUP.equals(task)) return "置顶加群";
         if (TASK_GROUP_OPS.equals(task)) return "群管理";
+        if (TASK_JOIN_WATERING.equals(task)) return "加群浇水";
+        if (TASK_PINNED_AUDIT.equals(task)) return "置顶查证";
+        if (TASK_EVERGREEN_AUDIT.equals(task)) return "本群查证";
+        if (TASK_WATER_AUDIT.equals(task)) return "置顶查水";
+        if (TASK_DAILY_REMAINING_WATER.equals(task)) return "每日剩余水量";
         return task;
     }
 
     private static void log(String message) {
         Log.i(TAG, "[WXPUSHER] " + message);
         try {
-            Class<?> fileLogger = Class.forName("com.cwj.dingtalksticker.FileLogger");
-            fileLogger.getMethod("i", String.class, String.class)
-                    .invoke(null, LOG_TAG, "[WXPUSHER] " + message);
+            FileLogger.write(FileLogger.CAT_SYSTEM, "[WXPUSHER] " + message);
         } catch (Throwable ignored) {
         }
     }

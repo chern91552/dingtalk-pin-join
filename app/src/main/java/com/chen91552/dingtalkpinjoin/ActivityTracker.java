@@ -3,6 +3,10 @@ package com.chen91552.dingtalkpinjoin;
 import android.app.Activity;
 import android.app.Application;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+
+import com.cwj.dingtalksticker.WxPusher;
 
 import de.robv.android.xposed.XposedHelpers;
 
@@ -26,6 +30,10 @@ public class ActivityTracker implements Application.ActivityLifecycleCallbacks {
         // 若是聊天页，顺便刷新 curCid/curName（覆盖 TopTracker hook 未触发的情况）
         try {
             String name = activity.getClass().getName();
+            if (name.contains("UserSettingsActivity")) {
+                new Handler(Looper.getMainLooper()).postDelayed(
+                        () -> PinJoinSettings.injectEntry(activity), 300L);
+            }
             if (name.contains("ChatMsgActivity")) {
                 Object conv = XposedHelpers.getObjectField(activity, "T0");
                 if (conv != null) {
@@ -38,6 +46,11 @@ public class ActivityTracker implements Application.ActivityLifecycleCallbacks {
             }
         } catch (Throwable ignored) {
         }
+
+        // The host process has no module-owned service. Check the daily schedule
+        // whenever DingTalk returns to the foreground; persistent date dedup
+        // guarantees that a successful notification is sent only once per day.
+        WxPusher.onHostActivityResumed(activity);
     }
 
     @Override public void onActivityCreated(Activity a, Bundle b) {}

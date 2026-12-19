@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import de.robv.android.xposed.XposedHelpers;
+import com.cwj.dingtalksticker.WxPusher;
 
 public final class ForestAudit {
 
@@ -212,6 +213,7 @@ public final class ForestAudit {
         summary("⏹ [" + taskName() + "] 已停止，进度 "
                 + processed + "/" + target);
         summary(statistics());
+        notifyWxPusher(taskName() + "已停止\n" + statistics());
         notifyStatusChanged();
         Toaster.show(taskName() + "已停止");
     }
@@ -1176,6 +1178,7 @@ public final class ForestAudit {
                 + TERMINAL_STATUS_VISIBLE_MS;
         summary("🏁 [" + taskName() + "] 结束：" + reason);
         summary(statistics());
+        notifyWxPusher(taskName() + "结束：" + reason + "\n" + statistics());
         notifyStatusChanged();
         if (completed) {
             Toaster.show(taskName() + "完成，共查询 " + processed + " 个群");
@@ -1195,6 +1198,8 @@ public final class ForestAudit {
                 + TERMINAL_STATUS_VISIBLE_MS;
         summary("🏁 [" + taskName() + "] 结束：" + userMessage);
         summary(statistics());
+        notifyWxPusher(taskName() + "异常停止：" + userMessage
+                + "\n" + statistics());
         notifyStatusChanged();
         Toaster.show(taskName() + "异常停止，已查询 " + processed + " 个群");
     }
@@ -1217,6 +1222,7 @@ public final class ForestAudit {
             summary(dateStatistics);
         }
         summary(statistics());
+        notifyWxPusher("本群查证已停止：当前群不在群里\n" + statistics());
         log("current group not joined cid=" + cid + " name=" + name);
         notifyStatusChanged();
         Toaster.show("本群查证已停止：当前群不在群里");
@@ -1235,6 +1241,7 @@ public final class ForestAudit {
             summary("[本群查证] 当前群 " + name + "：[不在群里]");
             summary("⏹ [本群查证] 已停止：当前群不在群里");
             summary(statistics());
+            notifyWxPusher("本群查证已停止：当前群不在群里\n" + statistics());
             log("current group not joined cid=" + cid + " name=" + name);
             notifyStatusChanged();
             Toaster.show("本群查证已停止：当前群不在群里");
@@ -1249,6 +1256,7 @@ public final class ForestAudit {
         summary("[" + taskName() + "] 下一群 " + name + "：[不在群里]");
         summary("⏹ [" + taskName() + "] 已停止：下一群不在群里");
         summary(statistics());
+        notifyWxPusher(taskName() + "已停止：下一群不在群里\n" + statistics());
         log("next group not joined cid=" + cid + " name=" + name);
         notifyStatusChanged();
         Toaster.show(taskName() + "已停止：下一群不在群里");
@@ -1542,6 +1550,10 @@ public final class ForestAudit {
 
     private static void summary(String message) {
         FileLogger.write(FileLogger.CAT_CERTIFICATE, message);
+    }
+
+    private static void notifyWxPusher(String message) {
+        WxPusher.notifyForestFinished(message, evergreenMode, waterRankMode);
     }
 
     private static void log(String message) {

@@ -2,6 +2,7 @@ package com.cwj.dingtalksticker;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.TimePickerDialog;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.SharedPreferences;
@@ -14,7 +15,10 @@ import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
+import android.widget.TextView;
 import android.widget.Toast;
+
+import java.util.Locale;
 
 /**
  * Settings entry for the lightweight WxPusher integration.
@@ -34,13 +38,15 @@ public final class WxPusherSettings
     private EditText sptInput;
     private RadioGroup modeInput;
     private CheckBox enabledInput;
-    private CheckBox dailyWaterInput;
-    private CheckBox singleWaterInput;
-    private CheckBox autoStickerInput;
-    private CheckBox statisticsInput;
-    private CheckBox charityTreeInput;
     private CheckBox joinGroupInput;
-    private CheckBox groupOpsInput;
+    private CheckBox joinWateringInput;
+    private CheckBox pinnedAuditInput;
+    private CheckBox evergreenAuditInput;
+    private CheckBox waterAuditInput;
+    private CheckBox dailyRemainingWaterInput;
+    private TextView dailyTimeInput;
+    private int dailyHour;
+    private int dailyMinute;
 
     public WxPusherSettings(Activity activity) {
         this.activity = activity;
@@ -79,7 +85,8 @@ public final class WxPusherSettings
         appTokenInput.setHint("AppToken（AT_ 开头）");
         appTokenInput.setSingleLine(true);
         appTokenInput.setInputType(InputType.TYPE_CLASS_TEXT
-                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         appTokenInput.setText(prefs.getString(WxPusher.KEY_APP_TOKEN, ""));
         layout.addView(appTokenInput, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -87,8 +94,7 @@ public final class WxPusherSettings
         uidInput = new EditText(activity);
         uidInput.setHint("UID（UID_ 开头）");
         uidInput.setSingleLine(true);
-        uidInput.setInputType(InputType.TYPE_CLASS_TEXT
-                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        uidInput.setInputType(InputType.TYPE_CLASS_TEXT);
         uidInput.setText(prefs.getString(WxPusher.KEY_UID, ""));
         layout.addView(uidInput, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -97,7 +103,8 @@ public final class WxPusherSettings
         sptInput.setHint("SPT（SPT_ 开头）");
         sptInput.setSingleLine(true);
         sptInput.setInputType(InputType.TYPE_CLASS_TEXT
-                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         sptInput.setText(prefs.getString(WxPusher.KEY_SPT, ""));
         layout.addView(sptInput, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -108,17 +115,39 @@ public final class WxPusherSettings
         modeInput.setOnCheckedChangeListener(this);
         updateModeFields(simple);
 
-        dailyWaterInput = addTask(layout, prefs, WxPusher.TASK_DAILY_WATER, "每日浇水");
-        singleWaterInput = addTask(layout, prefs, WxPusher.TASK_SINGLE_WATER, "单次浇水");
-        autoStickerInput = addTask(layout, prefs, WxPusher.TASK_AUTO_STICKER, "自动贴贴");
-        statisticsInput = addTask(layout, prefs, WxPusher.TASK_STATISTICS, "统计与查水");
-        charityTreeInput = addTask(layout, prefs, WxPusher.TASK_CHARITY_TREE, "公益树");
-        joinGroupInput = addTask(layout, prefs, WxPusher.TASK_JOIN_GROUP, "置顶加群");
-        groupOpsInput = addTask(layout, prefs, WxPusher.TASK_GROUP_OPS, "群管理");
+        joinGroupInput = addTask(
+                layout, prefs, WxPusher.TASK_JOIN_GROUP, "静默加群结束时通知");
+        joinWateringInput = addTask(
+                layout, prefs, WxPusher.TASK_JOIN_WATERING, "加群浇水结束时通知");
+        pinnedAuditInput = addTask(
+                layout, prefs, WxPusher.TASK_PINNED_AUDIT, "置顶查证结束时通知");
+        evergreenAuditInput = addTask(
+                layout, prefs, WxPusher.TASK_EVERGREEN_AUDIT, "本群查证结束时通知");
+        waterAuditInput = addTask(
+                layout, prefs, WxPusher.TASK_WATER_AUDIT, "置顶查水结束时通知");
+
+        dailyRemainingWaterInput = addTask(
+                layout, prefs, WxPusher.TASK_DAILY_REMAINING_WATER,
+                "每日推送绑定支付宝的剩余水量");
+        dailyHour = prefs.getInt(WxPusher.KEY_DAILY_WATER_HOUR, 20);
+        dailyMinute = prefs.getInt(WxPusher.KEY_DAILY_WATER_MINUTE, 0);
+        dailyTimeInput = new TextView(activity);
+        dailyTimeInput.setTextSize(15);
+        dailyTimeInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        updateDailyTimeText();
+        dailyTimeInput.setOnClickListener(view -> new TimePickerDialog(
+                activity,
+                (picker, hourOfDay, minute) -> {
+                    dailyHour = hourOfDay;
+                    dailyMinute = minute;
+                    updateDailyTimeText();
+                },
+                dailyHour, dailyMinute, true).show());
+        layout.addView(dailyTimeInput);
 
         new AlertDialog.Builder(activity)
                 .setTitle("WxPusher 消息推送")
-                .setMessage("选择推送模式和需要通知的任务")
+                .setMessage("选择推送模式和需要通知的任务。每日水量通知会在设定时间后、钉钉运行时查询并只成功推送一次。Token 仅保存在钉钉本地配置中。")
                 .setView(scrollView)
                 .setPositiveButton("保存", this)
                 .setNeutralButton("保存并测试", this)
@@ -142,21 +171,26 @@ public final class WxPusherSettings
                 .putString(WxPusher.KEY_APP_TOKEN, appToken)
                 .putString(WxPusher.KEY_UID, uid)
                 .putString(WxPusher.KEY_SPT, spt)
-                .putBoolean("task_" + WxPusher.TASK_DAILY_WATER, dailyWaterInput.isChecked())
-                .putBoolean("task_" + WxPusher.TASK_SINGLE_WATER, singleWaterInput.isChecked())
-                .putBoolean("task_" + WxPusher.TASK_AUTO_STICKER, autoStickerInput.isChecked())
-                .putBoolean("task_" + WxPusher.TASK_STATISTICS, statisticsInput.isChecked())
-                .putBoolean("task_" + WxPusher.TASK_CHARITY_TREE, charityTreeInput.isChecked())
                 .putBoolean("task_" + WxPusher.TASK_JOIN_GROUP, joinGroupInput.isChecked())
-                .putBoolean("task_" + WxPusher.TASK_GROUP_OPS, groupOpsInput.isChecked())
+                .putBoolean("task_" + WxPusher.TASK_JOIN_WATERING,
+                        joinWateringInput.isChecked())
+                .putBoolean("task_" + WxPusher.TASK_PINNED_AUDIT,
+                        pinnedAuditInput.isChecked())
+                .putBoolean("task_" + WxPusher.TASK_EVERGREEN_AUDIT,
+                        evergreenAuditInput.isChecked())
+                .putBoolean("task_" + WxPusher.TASK_WATER_AUDIT,
+                        waterAuditInput.isChecked())
+                .putBoolean("task_" + WxPusher.TASK_DAILY_REMAINING_WATER,
+                        dailyRemainingWaterInput.isChecked())
+                .putInt(WxPusher.KEY_DAILY_WATER_HOUR, dailyHour)
+                .putInt(WxPusher.KEY_DAILY_WATER_MINUTE, dailyMinute)
                 .commit();
 
-        boolean configSaved = saved && WxPusher.savePreferencesToConfig(activity);
         Toast.makeText(activity,
-                configSaved ? "WxPusher 配置已保存" : "WxPusher 配置文件保存失败",
+                saved ? "WxPusher 配置已保存" : "WxPusher 配置保存失败",
                 Toast.LENGTH_SHORT).show();
         if (which == DialogInterface.BUTTON_NEUTRAL) {
-            WxPusher.sendTestAsync("WxPusher 测试消息：润森模块推送配置正常。");
+            WxPusher.sendTestAsync("WxPusher 测试消息：置顶加群模块推送配置正常。");
         }
     }
 
@@ -179,6 +213,11 @@ public final class WxPusherSettings
         checkBox.setChecked(prefs.getBoolean("task_" + key, false));
         layout.addView(checkBox);
         return checkBox;
+    }
+
+    private void updateDailyTimeText() {
+        dailyTimeInput.setText(String.format(
+                Locale.ROOT, "每日通知时间  %02d:%02d  ›", dailyHour, dailyMinute));
     }
 
     private int dp(int value) {
